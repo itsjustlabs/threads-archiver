@@ -26,7 +26,13 @@ import {
 
 const ALARM_NAME        = 'threads-sync';
 const ALARM_PERIOD_MIN  = 60;   // each sync loads the Threads page once
-const DELTA_BATCH_SIZE  = 50;   // max post IDs per reply-count request
+// Max post IDs per reply-count request. Since 2026-11-23 Threads rejects more
+// than 30 with "variable_value_out_of_range" (30 works, 31 fails).
+const DELTA_BATCH_SIZE  = 30;
+const DELTA_BATCH_DELAY_MS = 500;
+// Max threads re-fetched for new replies per sync. The rest keep their old
+// count, so the next sync picks them up: a backlog never becomes a burst.
+const DELTA_MAX_REFETCH = 40;
 
 // ── install / startup ──────────────────────────────────────────────────────────
 
@@ -406,7 +412,7 @@ async function runSync() {
 
     // ── 4. Delta-reply check for existing posts ─────────────────────────────
     await setSyncStatus('syncing', { message: 'Checking for new replies…' });
-    await checkDeltas();
+    const replyCheck = await checkDeltas();
 
     // ── 5. Repair missing/expired media with fresh CDN URLs ─────────────────
     await setSyncStatus('syncing', { message: 'Repairing missing media…' });
@@ -414,7 +420,8 @@ async function runSync() {
 
     const stats = await getStorageStats();
     await setSyncStatus('idle', {
-      message:     `Sync complete — ${stats.threadCount} archived`,
+      message:     `Sync complete — ${stats.threadCount} archived` +
+        (replyCheck.failed ? ` (reply check failed: ${replyCheck.failed} of ${replyCheck.batches} requests)` : ''),
       lastSync:    Date.now(),
       threadCount: stats.threadCount,
       mediaBytes:  stats.mediaBytes,
@@ -1223,7 +1230,8 @@ function countMissingMedia(thread, existingIds = null) {
 
 async function checkDeltas() {
   const threads = await getAllThreads();
-  if (!threads.length) return;
+  const result = { batches: 0, failed: 0, refetched: 0, deferred: 0 };
+  if (!threads.length) return result;
 
   // Batch into groups to avoid huge requests
   for (let i = 0; i < threads.length; i += DELTA_BATCH_SIZE) {
@@ -1232,10 +1240,13 @@ async function checkDeltas() {
     const pks   = batch.map(t => t.pk).filter(Boolean);
     if (!pks.length) continue;
 
+    if (result.batches) await new Promise(r => setTimeout(r, DELTA_BATCH_DELAY_MS));
+    result.batches++;
     let counts;
     try {
       counts = await fetchCounts(pks);
     } catch (e) {
+      result.failed++;
       console.warn('[archiver] fetchCounts failed:', e.message);
       continue;
     }
@@ -1250,6 +1261,9 @@ async function checkDeltas() {
         await putThread({ ...thread, likeCount: c.likeCount, lastCheckedAt: Date.now() });
         continue;
       }
+
+      if (result.refetched >= DELTA_MAX_REFETCH) { result.deferred++; continue; }
+      result.refetched++;
 
       // New replies detected — re-fetch detail
       console.log(`[archiver] New replies on ${thread.code}: ${thread.replyCount} → ${c.replyCount}`);
@@ -1270,6 +1284,10 @@ async function checkDeltas() {
       }
     }
   }
+
+  console.log(`[archiver] Reply check: ${result.batches - result.failed} of ${result.batches} requests ok, ` +
+    `${result.refetched} thread(s) with new replies updated, ${result.deferred} left for the next sync`);
+  return result;
 }
 
 /**
